@@ -27,10 +27,10 @@ Emacs Denote package. It requires no external database, no tree-sitter parser,
 and no external binaries. Everything is driven by plain-text files and a
 predictable, human-readable, machine-parsable file-naming scheme.
 
-Because it reads and writes the exact same filenames, front matter, and
-`denote:` links as Emacs Denote, you can share one notes directory seamlessly
-between Emacs and Neovim—and pair it directly with `org.nvim` for Org files
-or use Markdown (YAML/TOML) and plain text out of the box.
+Share a notes directory with Emacs Denote using Org, Markdown (YAML/TOML),
+or plain text. The compatibility suite checks files and links against fixtures
+generated with Emacs. It documents differences in keyword sorting, duplicate
+keywords, punctuation and whitespace in tests/spec/emacs_parity_spec.lua.
 
 ==============================================================================
 2. INSTALLATION & SETUP                                         *denote-setup*
@@ -84,6 +84,15 @@ Four built-in file types are supported (plus custom entries in `file_types`):
 Custom entries in `file_types` can also supply `parse(lines)` and
 `rewrite(lines, updates, opts)` hooks to participate in `extract_title` and
 two-way front-matter sync.
+
+When syncing from front matter or converting formats, the identifier in the
+filename takes precedence. Changing it with `:Denote rename_identifier` or
+`:Denote rename_date` can break incoming links. Renaming a modified note
+leaves its edits unsaved. Save before changing its file type.
+
+Encrypted or compressed attachments such as `.org.gpg` and `.md.age` can be
+renamed and linked. Their contents are excluded from front matter operations,
+capture, text search, and previews.
 
 ==============================================================================
 5. COMMANDS                                                  *denote-commands*
@@ -223,6 +232,18 @@ link under the cursor and falls back to normal `<CR>` everywhere else.
 back to LSP hover or the native `K` when the cursor is not on a link.
 Press `g?` inside Explorer, Backlinks, or Query buffers for a keymap float.
 
+In Explorer, use `/` and `k` to filter, `S` to sort and `r` to reverse order.
+The cursor follows the selected file when the sort changes. Narrow windows
+show titles first. Mark files with `m`, unmark with `u`, or clear marks with
+`U`. Marks persist across filters. `D` asks before deleting and cancels the
+whole operation if a target has unsaved edits.
+
+In Query and Backlinks, `]f` and `[f` move between files. Use `<Tab>` to toggle
+matching lines and file headings. `Q` sends all matches in the current filtered
+view to |quickfix| in display order, including lines hidden by the toggle.
+Use `<CR>` to open a match in the original window, `v` or `s` to split, and `q`
+to close the results.
+
 ==============================================================================
 7. ORG MODE (ORG.NVIM) & MARKDOWN                              *denote-syntax*
 
@@ -300,8 +321,7 @@ Identifier lookups (following links, broken-link checks) search the active
 directory, every configured silo, and `journal.directory`.
 
 Full-text search ~
-Grep, query links, backlinks, unlinked mentions, and `:Denote check` share one
-engine (`lua/denote/search.lua`):
+Grep, query links, backlinks and unlinked mentions use the same search engine.
   - `rg` is used when installed and `search.ripgrep` is true. It always runs
     with `--no-ignore --hidden`, so `.gitignore`d and dot-directories never
     hide notes, and results are filtered through the Denote file index.
@@ -310,7 +330,14 @@ engine (`lua/denote/search.lua`):
   - Case is "smart": insensitive unless the pattern has an uppercase letter.
   - Unsaved buffer contents are searched instead of the file on disk.
   - The Backlinks and Query buffers search asynchronously and show
-    "(searching…)" until results arrive.
+    "Searching…" until results arrive. Closing the buffer cancels the search.
+  - The Lua scanner yields between batches of files to keep input responsive.
+  - Above 200 files, result headings, completion items and orphan lists use
+    filename titles. Their capitalization may differ from front matter.
+
+`:Denote check` reads each text note once, skipping code blocks and checking
+both `denote:` links and relative Markdown links. It uses the same cancellable
+Lua scanner with or without ripgrep.
 
 The statusline `%b` indicator is cached per note and refreshed in the
 background (`search.backlinks_indicator_ttl`), so it never blocks redraws.

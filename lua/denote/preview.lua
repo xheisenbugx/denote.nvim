@@ -17,12 +17,12 @@ local M = {}
 
 ---@param path string
 ---@return string[]
-local function read_all(path)
+local function read_preview(path, limit)
   local bufnr = utils.find_buffer(path)
   if bufnr and vim.api.nvim_buf_is_loaded(bufnr) then
-    return vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    return vim.api.nvim_buf_get_lines(bufnr, 0, limit or -1, false)
   end
-  return utils.read_lines(path)
+  return utils.read_lines(path, limit)
 end
 
 --- Find the first body line for a `::search` suffix (heading or custom id), or nil.
@@ -34,7 +34,7 @@ local function search_start(path, search)
     return nil
   end
   local num = tonumber(search)
-  if num then
+  if num and num >= 1 and num % 1 == 0 then
     return num
   end
   local headings = frontmatter.extract_headings(path)
@@ -57,14 +57,17 @@ end
 ---@return string[] lines
 ---@return string filetype
 function M.build(path, search)
-  local all = read_all(path)
+  local is_text = files.is_text_file(path)
+  local max_lines = (config.opts.preview and config.opts.preview.max_lines) or 20
+  local limit = not search and (200 + max_lines + 1) or nil
+  local all = is_text and read_preview(path, limit) or {}
   local ft = frontmatter.detect_file_type(path, all)
   local fm = ft and frontmatter.parse_lines(all, ft) or nil
   local body_start = (fm and fm.has_front_matter) and (fm.end_line + 1) or 1
-  local from = search_start(path, search) or body_start
+  local from = is_text and search_start(path, search) or body_start
 
   local parsed = naming.parse_filename(path)
-  local title = frontmatter.extract_title(path)
+  local title = fm and fm.title and fm.title ~= "" and fm.title or frontmatter.extract_title(path)
   local header = { title }
   local meta = { parsed.identifier or "" }
   if parsed.signature and parsed.signature ~= "" then
@@ -74,9 +77,8 @@ function M.build(path, search)
     meta[#meta + 1] = "_" .. table.concat(parsed.keywords, " _")
   end
   header[#header + 1] = table.concat(meta, "  ")
-  header[#header + 1] = string.rep("─", math.max(#title, 20))
+  header[#header + 1] = string.rep("─", math.max(vim.fn.strdisplaywidth(title), 20))
 
-  local max_lines = (config.opts.preview and config.opts.preview.max_lines) or 20
   local body = {}
   -- Skip leading blank lines
   while from <= #all and vim.trim(all[from]) == "" do
@@ -89,7 +91,7 @@ function M.build(path, search)
     body[#body + 1] = "…"
   end
   if #body == 0 then
-    body[1] = "(empty note)"
+    body[1] = is_text and "(empty note)" or "(no text preview)"
   end
 
   local filetype = (ft == "org") and "org" or (ft == "text" and "text" or "markdown")

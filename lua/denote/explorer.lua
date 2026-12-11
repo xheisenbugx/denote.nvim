@@ -8,23 +8,24 @@
 local config = require("denote.config")
 local create = require("denote.create")
 local files = require("denote.files")
-local frontmatter = require("denote.frontmatter")
 local naming = require("denote.naming")
 local pickers = require("denote.pickers")
 local rename = require("denote.rename")
 local sort = require("denote.sort")
+local ui = require("denote.ui")
 local utils = require("denote.utils")
 
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("denote_explorer")
+local marks = vim.api.nvim_create_namespace("denote_explorer_marks")
 
 --- Open the interactive Denote Explorer buffer.
 ---@param opts? { dir?: string, regexp?: string, keyword?: string, sort_by?: string, reverse?: boolean, denote_only?: boolean }
 ---@return integer bufnr
 function M.open(opts)
   opts = opts or {}
-  require("denote.ui").ensure_highlights()
+  ui.ensure_highlights()
   local cur_buf = vim.api.nvim_get_current_buf()
   local origin_buf = vim.bo[cur_buf].filetype ~= "denote-explorer" and cur_buf or nil
   local default_comp = config.opts.sort_dired_default_sort_component or "identifier"
@@ -39,7 +40,7 @@ function M.open(opts)
     exclude_regexp = "",
     keyword = opts.keyword or "",
     sort_by = opts.sort_by or default_comp,
-    reverse = opts.reverse == nil and default_rev or opts.reverse,
+    reverse = opts.reverse == true or (opts.reverse == nil and default_rev),
     denote_only = opts.denote_only ~= false,
     marked = {}, -- { [path] = true }
     rows = {}, -- { [lnum] = path }
@@ -71,61 +72,83 @@ function M.open(opts)
       regexp = state.regexp ~= "" and state.regexp or nil,
       not_regexp = state.exclude_regexp ~= "" and state.exclude_regexp or nil,
     })
-    if state.keyword ~= "" then
-      local kw_slug = naming.sluggify_keyword(state.keyword)
-      list = vim.tbl_filter(function(p)
-        local parsed = naming.parse_filename(p)
-        return vim.tbl_contains(parsed.keywords or {}, kw_slug)
-      end, list)
+    local parsed, included = {}, {}
+    local keyword = state.keyword ~= "" and naming.sluggify_keyword(state.keyword)
+    for _, path in ipairs(list) do
+      local item = naming.parse_filename(vim.fs.basename(path))
+      if not keyword or vim.tbl_contains(item.keywords, keyword) then
+        parsed[path] = item
+        included[#included + 1] = path
+      end
     end
-    return sort.sort_files(list, state.sort_by, state.reverse)
+    return sort.sort_files(included, state.sort_by, state.reverse, parsed), parsed
+  end
+
+  local count, marked_count = 0, 0
+  local function header()
+    local parts = { "Denote Explorer", count .. (count == 1 and " file" or " files") }
+    if marked_count > 0 then
+      parts[#parts + 1] = marked_count .. " marked"
+    end
+    parts[#parts + 1] = state.sort_by .. (state.reverse and " ↓" or " ↑")
+    if not state.denote_only then
+      parts[#parts + 1] = "all files"
+    end
+    if state.regexp ~= "" then
+      parts[#parts + 1] = "/" .. state.regexp .. "/"
+    end
+    if state.keyword ~= "" then
+      parts[#parts + 1] = "_" .. state.keyword
+    end
+    if state.exclude_regexp ~= "" then
+      parts[#parts + 1] = "!/" .. state.exclude_regexp .. "/"
+    end
+    local summary = table.concat(parts, "  ·  ")
+    local dir = vim.fn.fnamemodify(state.dir, ":~")
+    local w = vim.fn.bufwinid(buf)
+    local width = w ~= -1 and vim.api.nvim_win_get_width(w) or vim.o.columns
+    if vim.fn.strdisplaywidth(summary .. "  ·  " .. dir) > width then
+      dir = "…/" .. vim.fs.basename(state.dir)
+    end
+    return summary .. "  ·  " .. dir
   end
 
   local function render()
     if not vim.api.nvim_buf_is_valid(buf) then
       return
     end
-    local list = collect_files()
+    local win = vim.fn.bufwinid(buf)
+    local has_win = win ~= -1 and vim.api.nvim_win_is_valid(win)
+    local cur_row = has_win and vim.api.nvim_win_get_cursor(win)[1] or 3
+    local selected = state.rows[cur_row]
+    local list, items = collect_files()
+    count, marked_count = #list, vim.tbl_count(state.marked)
     state.rows = {}
-    local lines, hls = {}, {}
-
-    local filters = {}
-    if state.regexp ~= "" then
-      filters[#filters + 1] = "/" .. state.regexp .. "/"
+    local hints = ui.hints(buf, { "<CR> open", "g? help", "/ filter", "S sort", "m mark", "n new", "q close" })
+    local lines = { header(), hints }
+    local hls = { { 0, 0, -1, "DenoteBacklinksHeader" } }
+    local compact = has_win and vim.api.nvim_win_get_width(win) < 64
+    local signature_width = 0
+    for _, item in pairs(items) do
+      if item.signature then
+        signature_width = math.max(signature_width, math.min(10, vim.fn.strdisplaywidth(item.signature) + 3))
+      end
     end
-    if state.keyword ~= "" then
-      filters[#filters + 1] = "kw:" .. state.keyword
-    end
-    if state.exclude_regexp ~= "" then
-      filters[#filters + 1] = "!/" .. state.exclude_regexp .. "/"
-    end
-    local filter_str = #filters > 0 and ("  filter: " .. table.concat(filters, " ")) or ""
-    local dir_arrow = state.reverse and "↓" or "↑"
-    local marked_count = vim.tbl_count(state.marked)
-    local mark_str = marked_count > 0 and string.format("  [%d marked]", marked_count) or ""
-
-    lines[1] = string.format(
-      "Denote Explorer: %s  (%d files · sort: %s %s)%s%s  (g? help)",
-      vim.fn.fnamemodify(state.dir, ":~"),
-      #list,
-      state.sort_by,
-      dir_arrow,
-      filter_str,
-      mark_str
-    )
-    hls[#hls + 1] = { 0, 0, -1, "DenoteBacklinksHeader" }
-    lines[2] = string.rep("─", 78)
-    hls[#hls + 1] = { 1, 0, -1, "DenoteDelimiter" }
 
     if #list == 0 then
-      lines[3] = "  (no matching Denote files — press `n` to create one, `c` to clear filters)"
+      lines[3] = (state.keyword ~= "" or state.regexp ~= "" or state.exclude_regexp ~= "")
+          and "  No matches. Press c to clear filters."
+        or "  No notes yet. Press n to create your first note."
       hls[#hls + 1] = { 2, 0, -1, "Comment" }
     else
       for _, path in ipairs(list) do
-        local parsed = naming.parse_filename(path)
+        local parsed = items[path]
         local mark = state.marked[path] and "* " or "  "
         local row = #lines + 1
         state.rows[row] = path
+        if path == selected then
+          cur_row = row
+        end
 
         local parts = {}
         local col = 0
@@ -140,41 +163,50 @@ function M.open(opts)
           col = col + #text
         end
 
-        push(mark, state.marked[path] and "WarningMsg" or nil)
-        if parsed.identifier then
-          push(parsed.identifier, "DenoteIdentifier")
-        else
-          push(string.rep(" ", 15), "Comment")
+        push(mark)
+        if not compact then
+          push(parsed.identifier or string.rep(" ", 15), "DenoteIdentifier")
+          local sig = parsed.signature and (" ==" .. parsed.signature) or ""
+          local padding = signature_width - (parsed.signature and vim.fn.strdisplaywidth(sig) or 0)
+          push(sig .. string.rep(" ", math.max(0, padding)), "DenoteSignature")
+          push("  ")
         end
-
-        if parsed.signature then
-          push(" ==" .. parsed.signature, "DenoteSignature")
+        local title = parsed.title and naming.desluggify("title", parsed.title)
+          or (parsed.identifier and "(untitled)" or naming.split_extension(parsed.filename))
+        push(title, "DenoteTitle")
+        push(parsed.extension, "DenoteExtension")
+        if compact and parsed.signature then
+          push("  ==" .. parsed.signature, "DenoteSignature")
         end
-
-        local title = parsed.title and naming.desluggify("title", parsed.title) or parsed.filename
-        push("  " .. title, "DenoteTitle")
-
         if #parsed.keywords > 0 then
-          push("  __" .. table.concat(parsed.keywords, "_"), "DenoteKeywords")
+          push("  " .. table.concat(parsed.keywords, " · "), "DenoteKeywords")
+        end
+        if compact and parsed.identifier then
+          push("  " .. parsed.identifier, "DenoteIdentifier")
         end
 
-        if parsed.extension ~= "" then
-          push(" " .. parsed.extension, "DenoteExtension")
+        local subdir = path:sub(#state.dir + 2, -#parsed.filename - 2)
+        if subdir ~= "" then
+          push("  " .. subdir .. "/", "Directory")
         end
-
         lines[row] = table.concat(parts, "")
       end
     end
-
-    local win = vim.fn.bufwinid(buf)
-    local has_win = win ~= -1 and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf
-    local cur_row = has_win and vim.api.nvim_win_get_cursor(win)[1] or 3
 
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
 
     vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    vim.api.nvim_buf_clear_namespace(buf, marks, 0, -1)
+    ui.highlight_hints(buf, ns, hints)
+    if marked_count > 0 then
+      for row, path in pairs(state.rows) do
+        if state.marked[path] then
+          utils.add_highlight(buf, marks, "DenoteMark", row - 1, 0, 1)
+        end
+      end
+    end
     for _, h in ipairs(hls) do
       utils.add_highlight(buf, ns, h[4], h[1], h[2], h[3])
     end
@@ -198,6 +230,7 @@ function M.open(opts)
     end
   end
   pcall(vim.api.nvim_buf_set_name, buf, buf_name)
+  ui.list_window()
   render()
   local init_win = vim.fn.bufwinid(buf)
   if init_win ~= -1 and vim.api.nvim_win_is_valid(init_win) then
@@ -228,8 +261,15 @@ function M.open(opts)
         pcall(vim.api.nvim_del_augroup_by_id, exp_augroup)
         return
       end
-      if ev.data and ev.data.old_path and state.marked[ev.data.old_path] then
+      if ev.data and ev.data.old_path then
         state.marked[ev.data.old_path] = nil
+        local w = vim.fn.bufwinid(buf)
+        if w ~= -1 then
+          local row = vim.api.nvim_win_get_cursor(w)[1]
+          if state.rows[row] == ev.data.old_path then
+            state.rows[row] = ev.data.new_path
+          end
+        end
       end
       schedule_render()
     end,
@@ -254,7 +294,7 @@ function M.open(opts)
         marked_list[#marked_list + 1] = p
       end
     end
-    if #marked_list > 0 then
+    if next(state.marked) then
       table.sort(marked_list)
       return marked_list
     end
@@ -263,7 +303,7 @@ function M.open(opts)
   end
 
   local map = function(lhs, fn, desc)
-    vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, desc = "denote: " .. desc })
+    vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = lhs ~= "g", desc = "denote: " .. desc })
   end
 
   map("<CR>", function()
@@ -291,45 +331,53 @@ function M.open(opts)
     end
   end, "open note in split")
 
-  map("m", function()
-    local f = current_file()
-    if f then
-      state.marked[f] = true
-      render()
-      local row = vim.api.nvim_win_get_cursor(0)[1]
-      if row < vim.api.nvim_buf_line_count(buf) then
-        vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
-      end
+  -- Update only the mark and count. Re-sorting here used to reshuffle
+  -- random order and rebuild every highlight on every keypress.
+  local function set_mark(value)
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local path = state.rows[row]
+    if not path then
+      return
     end
+    if state.marked[path] ~= value then
+      state.marked[path] = value
+      marked_count = marked_count + (value and 1 or -1)
+      vim.bo[buf].modifiable = true
+      vim.api.nvim_buf_set_text(buf, row - 1, 0, row - 1, 1, { value and "*" or " " })
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, { header() })
+      vim.bo[buf].modifiable = false
+      vim.api.nvim_buf_clear_namespace(buf, marks, row - 1, row)
+      if value then
+        utils.add_highlight(buf, marks, "DenoteMark", row - 1, 0, 1)
+      end
+      vim.api.nvim_buf_clear_namespace(buf, ns, 0, 1)
+      utils.add_highlight(buf, ns, "DenoteBacklinksHeader", 0, 0, -1)
+    end
+    if value and state.rows[row + 1] then
+      vim.api.nvim_win_set_cursor(0, { row + 1, 0 })
+    end
+  end
+  map("m", function()
+    set_mark(true)
   end, "mark file")
   map("u", function()
-    local f = current_file()
-    if f then
-      state.marked[f] = nil
-      render()
-    end
+    set_mark(nil)
   end, "unmark file")
   map("U", function()
     state.marked = {}
     render()
   end, "unmark all")
 
-  map("/", function()
+  local function filter()
     vim.ui.input({ prompt = "Filter regexp: ", default = state.regexp }, function(input)
       if input ~= nil then
         state.regexp = vim.trim(input)
         render()
       end
     end)
-  end, "filter by regexp")
-  map("f", function()
-    vim.ui.input({ prompt = "Filter regexp: ", default = state.regexp }, function(input)
-      if input ~= nil then
-        state.regexp = vim.trim(input)
-        render()
-      end
-    end)
-  end, "filter by regexp")
+  end
+  map("/", filter, "filter by regexp")
+  map("f", filter, "filter by regexp")
   map("x", function()
     vim.ui.input({ prompt = "Exclude regexp: ", default = state.exclude_regexp }, function(input)
       if input ~= nil then
@@ -392,14 +440,21 @@ function M.open(opts)
   end, "reverse sort order")
 
   map("G", function()
-    local marked_list = {}
-    for p, v in pairs(state.marked) do
-      if v and utils.exists(p) then
-        marked_list[#marked_list + 1] = p
+    local targets = {}
+    if next(state.marked) then
+      targets = target_files()
+    else
+      for row = 3, count + 2 do
+        targets[#targets + 1] = state.rows[row]
       end
     end
-    table.sort(marked_list)
-    local targets = #marked_list > 0 and marked_list or collect_files()
+    targets = vim.tbl_filter(function(path)
+      return files.is_text_file(path)
+    end, targets)
+    if #targets == 0 then
+      utils.notify("No text notes to search")
+      return
+    end
     require("denote.query").grep(nil, { dir = state.dir, files = targets })
   end, "grep marked / visible files")
 
@@ -545,15 +600,22 @@ function M.open(opts)
     if #targets == 0 then
       return
     end
+    for _, path in ipairs(targets) do
+      local b = utils.find_buffer(path)
+      if b and vim.bo[b].modified then
+        utils.warn("Delete cancelled. Save or discard changes in " .. vim.fs.basename(path) .. " first.")
+        return
+      end
+    end
     local msg = #targets == 1 and ("Delete " .. vim.fn.fnamemodify(targets[1], ":t") .. "?")
       or string.format("Delete %d marked files?", #targets)
     if vim.fn.confirm(msg, "&No\n&Yes", 1) == 2 then
       for _, f in ipairs(targets) do
+        local b = utils.find_buffer(f)
         local ok_rm, rerr = os.remove(f)
         if ok_rm then
-          local b = utils.find_buffer(f)
           if b then
-            pcall(vim.api.nvim_buf_delete, b, { force = true })
+            pcall(vim.api.nvim_buf_delete, b, {})
           end
           state.marked[f] = nil
         else
@@ -582,7 +644,10 @@ function M.open(opts)
     render()
   end, "toggle denote-only / all files")
 
-  map("g", render, "refresh")
+  map("g", function()
+    files.invalidate(state.dir)
+    render()
+  end, "refresh")
   map("q", function()
     local win = vim.fn.bufwinid(buf)
     if

@@ -17,6 +17,7 @@
 ---@brief ]]
 
 local config = require("denote.config")
+local scan = require("denote.scan")
 local utils = require("denote.utils")
 
 local M = {}
@@ -76,9 +77,9 @@ local function is_word_byte(b)
   return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95
 end
 
---- Build a line matcher for the pure-Lua path. Returns fun(line): col|nil.
+--- Build a line matcher for the pure-Lua path. Returns the first and last matching byte columns.
 ---@param spec denote.SearchSpec
----@return fun(line: string): integer|nil
+---@return fun(line: string): integer|nil, integer|nil
 function M.matcher(spec)
   local sensitive = is_case_sensitive(spec)
   if spec.fixed then
@@ -99,14 +100,14 @@ function M.matcher(spec)
         if
           not is_word_byte(s > 1 and hay:byte(s - 1) or nil) and not is_word_byte(e < #hay and hay:byte(e + 1) or nil)
         then
-          return s
+          return s, e
         end
         init = s + 1
       end
     end
   end
   local case_flag = sensitive and "\\C" or "\\c"
-  local pat_v = spec.word and ("\\<(" .. spec.pattern .. ")\\>") or spec.pattern
+  local pat_v = spec.word and ("<(" .. spec.pattern .. ")>") or spec.pattern
   local pat_m = spec.word and ("\\<\\(" .. spec.pattern .. "\\)\\>") or spec.pattern
   local ok_re, re = pcall(vim.regex, "\\v" .. case_flag .. pat_v)
   if not ok_re then
@@ -114,35 +115,12 @@ function M.matcher(spec)
   end
   if ok_re and re then
     return function(line)
-      local s = re:match_str(line)
-      return s and (s + 1) or nil
+      local s, e = re:match_str(line)
+      return s and (s + 1) or nil, e
     end
   end
   -- Invalid regex in both dialects: fall back to a literal search.
   return M.matcher(vim.tbl_extend("force", spec, { fixed = true }))
-end
-
---- Buffers whose unsaved contents must take precedence over the file on disk.
----@param allowed table<string, boolean>
----@return table<string, integer> path -> bufnr
-local function modified_buffers(allowed)
-  local out = {}
-  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].modified then
-      local name = vim.api.nvim_buf_get_name(bufnr)
-      if name ~= "" then
-        local norm = utils.normalize(name)
-        if not allowed[norm] then
-          local real = (vim.uv or vim.loop).fs_realpath(norm) --[[@as string?]]
-          norm = real or norm
-        end
-        if allowed[norm] then
-          out[norm] = bufnr
-        end
-      end
-    end
-  end
-  return out
 end
 
 ---@param lines string[]
@@ -156,27 +134,6 @@ local function scan_lines(lines, path, match, out)
       out[#out + 1] = { file = path, lnum = lnum, col = col, text = vim.trim(line) }
     end
   end
-end
-
---- Pure-Lua search over `paths`.
----@param spec denote.SearchSpec
----@param paths string[]
----@param buffers table<string, integer>
----@return denote.SearchMatch[]
-local function lua_search(spec, paths, buffers)
-  local match = M.matcher(spec)
-  local out = {}
-  for _, path in ipairs(paths) do
-    local bufnr = buffers[path]
-    local lines
-    if bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
-      lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    else
-      lines = utils.read_lines(path)
-    end
-    scan_lines(lines, path, match, out)
-  end
-  return out
 end
 
 --- Convert a simple anchored Lua directory pattern (e.g. `^%.git$`) to a literal name for `rg --glob`.
@@ -220,7 +177,10 @@ M.MAX_EXPLICIT_FILES = 200
 local function rg_command(spec)
   local cmd = {
     "rg",
-    "--vimgrep",
+    "--with-filename",
+    "--line-number",
+    "--column",
+    "--null",
     "--no-heading",
     "--color=never",
     "--no-ignore",
@@ -265,17 +225,27 @@ end
 ---@param skip table<string, integer>
 ---@return denote.SearchMatch[]
 local function parse_rg(stdout, allowed, skip)
-  local out, seen = {}, {}
-  for line in stdout:gmatch("[^\r\n]+") do
-    local fpath, lnum, col, text = line:match("^(.-):(%d+):(%d+):(.*)$")
-    if fpath then
-      local norm = utils.normalize(fpath)
-      local key = norm .. ":" .. lnum
-      if allowed[norm] and not skip[norm] and not seen[key] then
-        seen[key] = true
-        out[#out + 1] = { file = norm, lnum = tonumber(lnum) or 1, col = tonumber(col) or 1, text = vim.trim(text) }
+  -- --column reports the first hit per line. NUL separates filenames even
+  -- when a directory contains colons, digits, or a newline.
+  local out = {}
+  local pos = 1
+  while pos <= #stdout do
+    local sep = stdout:find("\0", pos, true)
+    if not sep then
+      break
+    end
+    local path = stdout:sub(pos, sep - 1)
+    local eol = stdout:find("\n", sep + 1, true) or (#stdout + 1)
+    if not allowed[path] then
+      path = utils.normalize(path)
+    end
+    if allowed[path] and not skip[path] then
+      local lnum, col, text = stdout:sub(sep + 1, eol - 1):match("^(%d+):(%d+):(.*)$")
+      if lnum then
+        out[#out + 1] = { file = path, lnum = tonumber(lnum), col = tonumber(col), text = vim.trim(text) }
       end
     end
+    pos = eol + 1
   end
   return out
 end
@@ -308,91 +278,91 @@ end
 ---@param on_done? fun(matches: denote.SearchMatch[])
 ---@return denote.SearchMatch[]|denote.SearchHandle
 function M.run(spec, on_done)
-  local files = {}
-  for i, f in ipairs(spec.files or {}) do
-    files[i] = utils.normalize(f)
+  local files, allowed = {}, {}
+  for _, f in ipairs(spec.files or {}) do
+    local path = utils.normalize(f)
+    if not allowed[path] then
+      files[#files + 1] = path
+      allowed[path] = true
+    end
   end
   spec = vim.tbl_extend("force", spec, { files = files })
 
+  local buffers = scan.modified_buffers(allowed)
+  local function lua_search(paths, out)
+    local match = M.matcher(spec)
+    local function visit(path, lines)
+      scan_lines(lines, path, match, out)
+    end
+    local function results()
+      -- A full Lua scan already visits candidates and lines in order.
+      return paths == files and out or order(out, files)
+    end
+    if on_done then
+      return scan.each(paths, buffers, visit, function()
+        on_done(results())
+      end)
+    end
+    scan.each(paths, buffers, visit)
+    return results()
+  end
+
   if not spec.pattern or spec.pattern == "" or #files == 0 then
     if on_done then
-      vim.schedule(function()
+      return scan.each({}, {}, function() end, function()
         on_done({})
       end)
-      return { cancel = function() end }
     end
     return {}
   end
-
-  local allowed = {}
-  for _, f in ipairs(files) do
-    allowed[f] = true
+  if not M.use_ripgrep() then
+    return lua_search(files, {})
   end
-  local buffers = modified_buffers(allowed)
 
   local function finish_rg(res)
-    local out
-    if res.code == 0 or (res.code == 1 and (res.stdout or "") == "") then
-      out = parse_rg(res.stdout or "", allowed, buffers)
-    elseif res.code == 2 and (res.stdout or "") ~= "" then
-      -- Partial failure (e.g. an unreadable file) but real matches were found.
-      out = parse_rg(res.stdout, allowed, buffers)
-    else
-      -- rg could not run the pattern (e.g. Vim-only regex syntax): use the Lua engine.
-      return order(lua_search(spec, files, buffers), files)
+    if res.code ~= 0 and res.code ~= 1 and not (res.code == 2 and (res.stdout or "") ~= "") then
+      return lua_search(files, {})
     end
-    local dirty = vim.tbl_keys(buffers)
-    if #dirty > 0 then
-      vim.list_extend(out, lua_search(spec, dirty, buffers))
+    local out = parse_rg(res.stdout or "", allowed, buffers)
+    if next(buffers) then
+      return lua_search(vim.tbl_keys(buffers), out)
     end
-    return order(out, files)
-  end
-
-  if not M.use_ripgrep() then
+    order(out, files)
     if on_done then
-      local cancelled = false
-      vim.schedule(function()
-        if not cancelled then
-          on_done(order(lua_search(spec, files, buffers), files))
-        end
-      end)
-      return {
-        cancel = function()
-          cancelled = true
-        end,
-      }
+      on_done(out)
     end
-    return order(lua_search(spec, files, buffers), files)
+    return out
   end
 
   local cmd = rg_command(spec)
   if not on_done then
     local ok_sys, proc = pcall(vim.system, cmd, { text = true })
     if not ok_sys then
-      return order(lua_search(spec, files, buffers), files)
+      return lua_search(files, {})
     end
     return finish_rg(proc:wait())
   end
 
-  local cancelled = false
+  local cancelled, fallback = false, nil
   local ok_sys, proc = pcall(vim.system, cmd, { text = true }, function(res)
     vim.schedule(function()
       if not cancelled then
-        on_done(finish_rg(res))
+        local result = finish_rg(res)
+        if result.cancel then
+          fallback = result
+        end
       end
     end)
   end)
   if not ok_sys then
-    vim.schedule(function()
-      if not cancelled then
-        on_done(order(lua_search(spec, files, buffers), files))
-      end
-    end)
+    return lua_search(files, {})
   end
   return {
     cancel = function()
       cancelled = true
-      if ok_sys and proc then
+      if fallback then
+        fallback.cancel()
+      else
         pcall(proc.kill, proc, 15)
       end
     end,

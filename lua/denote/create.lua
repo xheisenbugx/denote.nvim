@@ -185,8 +185,12 @@ function M.create_sync(opts)
     should_save = (not should_open) or config.opts.save_buffer_after_creation
   end
 
+  if not should_save and utils.exists(path) then
+    utils.error("A note already exists at " .. path)
+    return meta
+  end
   if should_save then
-    local ok_write, werr = utils.write_file(path, content)
+    local ok_write, werr = utils.write_file(path, content, true)
     if not ok_write then
       utils.error("Failed to create note: " .. tostring(werr))
       return meta

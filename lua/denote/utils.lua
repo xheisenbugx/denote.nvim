@@ -11,6 +11,17 @@ function M.normalize(path)
   if not path or path == "" then
     return ""
   end
+  -- Index paths already have an absolute, normalized parent. Avoid running
+  -- vim.fs.normalize for every candidate on each search.
+  if
+    path:sub(1, 1) == "/"
+    and path:sub(-1) ~= "/"
+    and not path:find("//", 1, true)
+    and not path:find("/.", 1, true)
+    and not path:find("[$\\]")
+  then
+    return path
+  end
   local norm = vim.fs.normalize(path)
   if #norm > 1 then
     norm = norm:gsub("/+$", "")
@@ -96,11 +107,12 @@ end
 
 local write_seq = 0
 
---- Write a string to a file atomically via sibling temp file + rename.
+--- Stage contents in a sibling temp file, then replace or exclusively create the destination.
 ---@param path string
 ---@param content string
+---@param exclusive? boolean Fail if the destination exists
 ---@return boolean, string|nil
-function M.write_file(path, content)
+function M.write_file(path, content, exclusive)
   local parent = vim.fn.fnamemodify(path, ":h")
   if parent ~= "" and not M.is_dir(parent) then
     if not M.ensure_dir(parent) then
@@ -113,11 +125,31 @@ function M.write_file(path, content)
   if not f then
     return false, err
   end
+  local st = not exclusive and uv.fs_stat(path)
+  if st then
+    -- Replacing a private note must not reset it to the user's default mode.
+    local ok, mode_err = uv.fs_chmod(tmp, st.mode % 512)
+    if not ok then
+      f:close()
+      os.remove(tmp)
+      return false, tostring(mode_err)
+    end
+  end
   local ok_w, werr = f:write(content)
   local ok_c, cerr = f:close()
   if not ok_w or not ok_c then
     pcall(os.remove, tmp)
     return false, tostring(werr or cerr or "Write failed")
+  end
+  if exclusive then
+    -- Never overwrite an existing file, even if a cached listing was stale.
+    local ok, copy_err = uv.fs_copyfile(tmp, path, { excl = true, ficlone = false, ficlone_force = false })
+    os.remove(tmp)
+    if not ok then
+      return false, tostring(copy_err)
+    end
+    M.notify_fs_change()
+    return true, nil
   end
   local ok_mv, merr = uv.fs_rename(tmp, path)
   if not ok_mv then

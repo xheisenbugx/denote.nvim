@@ -203,21 +203,21 @@ function M.schedule_decorate(bufnr)
     prev.timer:stop()
     prev.timer:close()
   end
-  local gen = (prev and prev.gen or 0) + 1
   local timer = assert(uv.new_timer())
-  decorate_timers[bufnr] = { timer = timer, gen = gen }
+  decorate_timers[bufnr] = { timer = timer }
   timer:start(
     delay,
     0,
     vim.schedule_wrap(function()
-      timer:stop()
-      timer:close()
       local cur = decorate_timers[bufnr]
-      if cur and cur.gen == gen then
-        decorate_timers[bufnr] = nil
-        if vim.api.nvim_buf_is_valid(bufnr) then
-          ui.decorate_buffer(bufnr)
-        end
+      -- A replacement or BufWipeout may have closed this timer after it fired.
+      if not cur or cur.timer ~= timer then
+        return
+      end
+      timer:close()
+      decorate_timers[bufnr] = nil
+      if vim.api.nvim_buf_is_valid(bufnr) then
+        ui.decorate_buffer(bufnr)
       end
     end)
   )
@@ -272,6 +272,9 @@ function M.setup_autocmds()
       end
       local ft = vim.bo[bufnr].filetype
       if ft == "markdown" or ft == "md" or ft == "text" or ft == "org" then
+        if ev.event == "FocusGained" then
+          vim.b[bufnr].denote_decorated_state = nil
+        end
         M.schedule_decorate(bufnr)
       end
     end,

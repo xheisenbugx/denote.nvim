@@ -82,8 +82,9 @@ end
 ---@param paths string[]
 ---@param component? "identifier"|"title"|"keywords"|"signature"|"last-modified"|"mtime"|"random"
 ---@param reverse? boolean
+---@param parsed? table<string,denote.ParsedFile> Pre-parsed filenames by path
 ---@return string[]
-function M.sort_files(paths, component, reverse)
+function M.sort_files(paths, component, reverse, parsed)
   component = component or "identifier"
   -- Accept Emacs aliases
   if component == "keyword" then
@@ -103,10 +104,12 @@ function M.sort_files(paths, component, reverse)
 
   local entries = {}
   for i, path in ipairs(paths) do
-    local p = naming.parse_filename(path)
+    local p = parsed and parsed[path] or naming.parse_filename(vim.fs.basename(path))
     entries[i] = {
       path = path,
       parsed = p,
+      key = (component == "title" and (p.title or ""):lower())
+        or (component == "keywords" and table.concat(p.keywords, "_"):lower()),
       mtime = component == "last-modified" and files.mtime(path) or 0,
     }
   end
@@ -114,14 +117,12 @@ function M.sort_files(paths, component, reverse)
   table.sort(entries, function(a, b)
     local cmp = 0
     if component == "title" then
-      local ta = (a.parsed.title or ""):lower()
-      local tb = (b.parsed.title or ""):lower()
+      local ta, tb = a.key, b.key
       if ta ~= tb then
         cmp = ta < tb and -1 or 1
       end
     elseif component == "keywords" then
-      local ka = table.concat(a.parsed.keywords or {}, "_"):lower()
-      local kb = table.concat(b.parsed.keywords or {}, "_"):lower()
+      local ka, kb = a.key, b.key
       if ka == "" and kb ~= "" then
         cmp = 1
       elseif ka ~= "" and kb == "" then

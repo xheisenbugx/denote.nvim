@@ -138,7 +138,7 @@ function M.format_link(target, description, opts)
     if id_only or ((not description or description == "") and style ~= "relative") then
       return string.format("[[denote:%s]]", target)
     end
-    if style == "wiki" then
+    if style == "wiki" and not target:find("|", 1, true) then
       return string.format("[[denote:%s|%s]]", target, desc)
     elseif style == "relative" and opts.file_path then
       local from_dir = opts.from_dir or config.directory()
@@ -175,13 +175,12 @@ function M.parse_target(target)
   if qf then
     return { kind = "query-filenames", query = qf }
   end
-  local id, search = target:match("^(" .. naming.ID_PATTERN .. ")::(.*)$")
-  if id then
+  local id, search = target:match("^(.-)::(.*)$")
+  id = id or target
+  -- A free-form @@identifier is also a valid shorthand query. An exact
+  -- vault match takes precedence. Explicit query tokens always win above.
+  if id:match("^" .. naming.ID_PATTERN .. "$") or files.has_id(id) then
     return { kind = "id", identifier = id, search = search }
-  end
-  local plain_id = target:match("^(" .. naming.ID_PATTERN .. ")$")
-  if plain_id then
-    return { kind = "id", identifier = plain_id }
   end
   -- Fallback: treat non-ID denote: target as a query-contents search (Denote 4.0 shorthand)
   return { kind = "query-contents", query = target }
@@ -225,76 +224,52 @@ function M.parse_line(line, lnum)
     }
   end
 
-  -- 1. Org bracket link with description: [[denote:TARGET][DESC]]
+  -- Balanced delimiters allow regex groups and character classes in
+  -- live queries, and nested brackets in descriptions.
   local init = 1
   while true do
-    local s, e, target, desc = line:find("%[%[denote:([^%]]+)%]%[([^%]]*)%]%]", init)
+    local s = line:find("[[denote:", init, true)
     if not s then
       break
     end
-    add(s, e, line:sub(s, e), target, desc, "org")
-    init = e + 1
+    local _, e, dest, label = line:find("^%[(%b[])(%b[])%]", s)
+    if e then
+      add(s, e, line:sub(s, e), dest:sub(9, -2), label:sub(2, -2), "org")
+    else
+      _, e, dest = line:find("^%[(%b[])%]", s)
+      if e then
+        local content = dest:sub(9, -2)
+        local target, desc = content:match("^([^|]+)|(.*)$")
+        add(s, e, line:sub(s, e), target or content, desc, target and "wiki" or "org")
+      end
+    end
+    init = e and e + 1 or s + 2
   end
 
-  -- 2. Wikilink with pipe description: [[denote:TARGET|DESC]]
   init = 1
   while true do
-    local s, e, target, desc = line:find("%[%[denote:([^%]|]+)|([^%]]*)%]%]", init)
+    local s, e, label, dest = line:find("(%b[])(%b())", init)
     if not s then
       break
     end
-    add(s, e, line:sub(s, e), target, desc, "wiki")
-    init = e + 1
-  end
-
-  -- 3. Org/Wiki bare bracket link: [[denote:TARGET]]
-  init = 1
-  while true do
-    local s, e, target = line:find("%[%[denote:([^%]]+)%]%]", init)
-    if not s then
-      break
-    end
-    add(s, e, line:sub(s, e), target, nil, "org")
-    init = e + 1
-  end
-
-  -- 4. Markdown link: [DESC](denote:TARGET)
-  init = 1
-  while true do
-    local s, e, desc, target = line:find("%[([^%]]*)%]%(denote:([^%)]+)%)", init)
-    if not s then
-      break
-    end
-    add(s, e, line:sub(s, e), target, desc, "markdown")
-    init = e + 1
-  end
-
-  -- 4b. Relative Markdown link pointing to a Denote file: [DESC](path/to/ID--title.md#anchor)
-  init = 1
-  while true do
-    local s, e, desc, href = line:find("%[([^%]]*)%]%(([^%)]+)%)", init)
-    if not s then
-      break
-    end
-    if not is_occupied(s, e) and not (s > 1 and line:sub(s - 1, s - 1) == "!") then
-      if
-        not href:match("^denote:")
-        and not href:match("^https?://")
-        and not href:match("^mailto:")
-        and not href:match("^#")
-      then
-        local file_part, anchor = href:match("^([^#]+)(#.+)$")
-        local id = naming.retrieve_identifier(file_part or href)
-        if id then
-          local target = anchor and (id .. "::" .. anchor) or id
-          add(s, e, line:sub(s, e), target, desc, "markdown")
-        end
+    local desc, href = label:sub(2, -2), dest:sub(2, -2)
+    if href:sub(1, 7) == "denote:" then
+      add(s, e, line:sub(s, e), href:sub(8), desc, "markdown")
+    elseif
+      not (s > 1 and line:sub(s - 1, s - 1) == "!")
+      and not href:match("^%a[%w+.-]*:")
+      and not href:match("^#")
+    then
+      local file_part, anchor = href:match("^([^#]+)(#.+)$")
+      local id = naming.retrieve_identifier(file_part or href)
+      if id then
+        add(s, e, line:sub(s, e), anchor and (id .. "::" .. anchor) or id, desc, "markdown")
       end
     end
     init = e + 1
   end
 
-  -- 5. Plain bare link: denote:ID or denote:ID::search
+  -- Plain bare link: denote:ID or denote:ID::search
   init = 1
   while true do
     local s, e, target = line:find("denote:([^%s%[%]%(%)<>\"'`]+)", init)

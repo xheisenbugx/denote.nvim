@@ -71,9 +71,8 @@ end
 ---@return string|nil
 function M.detect_file_type(path, lines)
   local _, ext = naming.split_extension(vim.fn.fnamemodify(path, ":t"))
-  -- Strip compound encryption suffix if any (e.g. ".org.gpg" -> ".org")
-  local primary = ext:match("^(%.[^%.]+)") or ext
-  primary = primary:lower()
+  -- Never treat encrypted or compressed bytes as the underlying plaintext.
+  local primary = ext:lower()
 
   if primary == ".org" then
     return "org"
@@ -634,6 +633,9 @@ end
 ---@param path string
 ---@return denote.ParsedFrontMatter|nil
 function M.parse_file(path)
+  if not M.detect_file_type(path, {}) then
+    return nil
+  end
   local bufnr = utils.find_buffer(path)
   local lines
   if bufnr and vim.api.nvim_buf_is_loaded(bufnr) then
@@ -708,6 +710,16 @@ function M.extract_title(path)
   end
   local stem = naming.split_extension(parsed.filename)
   return stem
+end
+
+-- Opening every file for a title blocks the editor in large collections.
+-- Use filename metadata for bulk displays and resolve full titles on demand.
+---@nodoc
+function M.list_title(path, parsed, count)
+  if count <= 200 then
+    return M.extract_title(path)
+  end
+  return parsed.title and naming.desluggify("title", parsed.title) or parsed.filename
 end
 
 --- Rewrite front matter fields (`title`, `keywords`, `signature`, `identifier`) in `lines`
@@ -956,6 +968,9 @@ end
 ---@param path string
 ---@return denote.Heading[]
 function M.extract_headings(path)
+  if not M.detect_file_type(path, {}) then
+    return {}
+  end
   local bufnr = utils.find_buffer(path)
   local lines
   if bufnr and vim.api.nvim_buf_is_loaded(bufnr) then
