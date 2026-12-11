@@ -670,7 +670,7 @@ M.append({path}, {text}, {cursor?}, {opts?})             *denote.capture.append*
         {opts?}    ({open?:boolean,how?:string,save?:boolean})
 
     Returns: ~
-        ({path:string,bufnr?:integer,cursor:integer[]})
+        ({path:string,bufnr?:integer,cursor:integer[]}|nil)
 
 
 M.run({entry}, {ctx}, {opts?})                              *denote.capture.run*
@@ -1408,13 +1408,13 @@ M.reset()                                                  *denote.search.reset*
 
 
 M.matcher({spec})                                        *denote.search.matcher*
-     Build a line matcher for the pure-Lua path. Returns fun(line): col|nil.
+     Build a line matcher for the pure-Lua path. Returns the first and last matching byte columns.
 
     Parameters: ~
         {spec}  (denote.SearchSpec)
 
     Returns: ~
-        (fun(line:string):integer|nil)
+        (fun(line:string):integer|nil,integer|nil)
 
 
 denote.SearchHandle                                        *denote.SearchHandle*

@@ -117,7 +117,10 @@ local function subcommands()
       d.rename_file_using_front_matter()
     end,
     change_file_type = function(args)
-      d.change_file_type_and_front_matter(nil, #args > 0 and args[1] or nil)
+      local _, err = d.change_file_type_and_front_matter(nil, #args > 0 and args[1] or nil)
+      if err then
+        require("denote.utils").error(err)
+      end
     end,
     add_front_matter = function()
       d.add_front_matter()

@@ -447,8 +447,12 @@ end
 ---@param text string
 ---@param cursor? integer Byte offset of the cursor in `text`
 ---@param opts? { open?: boolean, how?: string, save?: boolean }
----@return { path: string, bufnr?: integer, cursor: integer[] }
+---@return { path: string, bufnr?: integer, cursor: integer[] }|nil
 function M.append(path, text, cursor, opts)
+  if not require("denote.files").is_text_file(path) then
+    utils.error("Cannot append to a non-text note: " .. path)
+    return nil
+  end
   opts = opts or {}
   local open = opts.open ~= false
   local bufnr = utils.find_buffer(path)
@@ -459,13 +463,24 @@ function M.append(path, text, cursor, opts)
     bufnr = utils.open_file(path, opts.how)
   end
   local old_lines
+  local crlf = false
   if bufnr then
+    if not vim.bo[bufnr].modifiable or vim.bo[bufnr].readonly then
+      utils.error("Cannot append to a read-only note: " .. path)
+      return nil
+    end
     old_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     if #old_lines == 1 and old_lines[1] == "" then
       old_lines = {}
     end
   else
-    old_lines = vim.split(utils.read_file(path) or "", "\n", { plain = true })
+    local raw = utils.read_file(path)
+    if not raw or raw:find("\0", 1, true) then
+      utils.error("Cannot read text from " .. path)
+      return nil
+    end
+    crlf = raw:find("\r\n", 1, true) ~= nil
+    old_lines = vim.split(raw, crlf and "\r\n" or "\n", { plain = true })
     if old_lines[#old_lines] == "" then
       table.remove(old_lines)
     end
@@ -512,7 +527,11 @@ function M.append(path, text, cursor, opts)
       pcall(vim.api.nvim_win_set_cursor, 0, pos)
     end
   else
-    utils.write_file(path, content)
+    local ok, err = utils.write_file(path, crlf and content:gsub("\n", "\r\n") or content)
+    if not ok then
+      utils.error("Failed to append to " .. path .. ": " .. tostring(err))
+      return nil
+    end
   end
   return { path = path, bufnr = bufnr, cursor = pos }
 end

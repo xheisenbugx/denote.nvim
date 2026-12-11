@@ -71,8 +71,14 @@ function M.unlinked_mentions(opts, on_done)
   M.last_mention_target = { path = path, identifier = id, title = title }
 
   local use_word = title:match("^%w") ~= nil and title:match("%w$") ~= nil
-  local spec =
-    { pattern = title, fixed = true, word = use_word, case = "insensitive", files = candidates_excluding(path) }
+  local spec = {
+    pattern = title,
+    fixed = true,
+    word = use_word,
+    case = "insensitive",
+    files = candidates_excluding(path),
+    root = config.directory(),
+  }
   local quickfix = opts.quickfix ~= false and on_done == nil and opts.sync ~= true
 
   local function present(found)
@@ -195,67 +201,6 @@ end
 ---@field broken { file: string, lnum: integer, col: integer, identifier: string }[]
 ---@field orphans string[] Notes no other note links to
 
---- Read lines of `path` (from loaded buffer if open, else disk).
----@param path string
----@return string[]
-local function file_lines(path)
-  local bufnr = utils.find_buffer(path)
-  if bufnr and vim.api.nvim_buf_is_loaded(bufnr) then
-    return vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  end
-  return utils.read_lines(path)
-end
-
---- Build the vault report from all lines containing `denote:` links.
----@param notes string[]
----@param matches denote.SearchMatch[]
----@return denote.CheckReport
-local function build_report(notes, matches)
-  local ui = require("denote.ui")
-  local linked, broken, known, self_ids = {}, {}, {}, {}
-  local lines_cache, code_cache = {}, {}
-  for _, m in ipairs(matches) do
-    local self_id = self_ids[m.file]
-    if self_id == nil then
-      self_id = naming.retrieve_identifier(m.file) or false
-      self_ids[m.file] = self_id
-    end
-    local flines = lines_cache[m.file]
-    if flines == nil then
-      flines = file_lines(m.file)
-      lines_cache[m.file] = flines
-      local ft = frontmatter.detect_file_type(m.file, flines)
-      code_cache[m.file] = ui.code_block_lines(flines, ft)
-    end
-    if not code_cache[m.file][m.lnum] then
-      local raw_line = flines[m.lnum] or m.text
-      for _, link in ipairs(links.parse_line(m.text, m.lnum)) do
-        local id = link.kind == "id" and link.identifier or nil
-        if id then
-          if known[id] == nil then
-            known[id] = files.has_id(id)
-          end
-          if id ~= self_id then
-            linked[id] = true
-          end
-          if not known[id] then
-            local col = raw_line:find(link.raw, 1, true) or m.col or 1
-            broken[#broken + 1] = { file = m.file, lnum = m.lnum, col = col, identifier = id }
-          end
-        end
-      end
-    end
-  end
-  local orphans = {}
-  for _, path in ipairs(notes) do
-    local id = naming.retrieve_identifier(path)
-    if id and not linked[id] then
-      orphans[#orphans + 1] = path
-    end
-  end
-  return { broken = broken, orphans = orphans }
-end
-
 --- Scan every note for broken links and orphans.
 --- Without `on_done` returns the report directly; with it, runs asynchronously.
 ---@param opts? { quickfix?: boolean, orphans?: boolean, sync?: boolean }
@@ -265,23 +210,57 @@ function M.check(opts, on_done)
   opts = opts or {}
   local notes = files.list({ denote_only = true })
   local dirs = files.search_dirs()
-  local seen_text, text_notes = {}, {}
+  local scan = require("denote.scan")
+  local ui = require("denote.ui")
+  local seen_text, text_notes, known = {}, {}, {}
   for _, d in ipairs(dirs) do
-    for _, p in ipairs(files.list({ dir = d, denote_only = true, text_only = true })) do
-      local norm = utils.normalize(p)
-      if not seen_text[norm] then
-        seen_text[norm] = true
+    for id in pairs(files.identifier_set(d)) do
+      known[id] = true
+    end
+    for _, p in ipairs(files.list({ dir = d, text_only = true })) do
+      if not seen_text[p] then
+        seen_text[p] = true
         text_notes[#text_notes + 1] = p
       end
     end
   end
-  local spec = {
-    pattern = "denote:",
-    fixed = true,
-    case = "sensitive",
-    files = text_notes,
-    root = #dirs == 1 and dirs[1] or nil,
-  }
+
+  -- Read each file just once. Parsing the original line keeps byte columns
+  -- correct for indentation and repeated links, including relative Markdown.
+  local linked, broken = {}, {}
+  local function visit(path, lines)
+    local in_code, self_id
+    for lnum, line in ipairs(lines) do
+      if line:find("denote:", 1, true) or line:find("](", 1, true) then
+        if not in_code then
+          in_code = ui.code_block_lines(lines, frontmatter.detect_file_type(path, lines))
+          self_id = naming.retrieve_identifier(vim.fs.basename(path))
+        end
+        if not in_code[lnum] then
+          for _, link in ipairs(links.parse_line(line, lnum)) do
+            local id = link.identifier
+            if id and id ~= self_id then
+              linked[id] = true
+              if not known[id] then
+                broken[#broken + 1] = { file = path, lnum = lnum, col = link.start_col, identifier = id }
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local function result()
+    local orphans = {}
+    for _, path in ipairs(notes) do
+      local id = naming.retrieve_identifier(vim.fs.basename(path))
+      if id and not linked[id] then
+        orphans[#orphans + 1] = path
+      end
+    end
+    return { broken = broken, orphans = orphans }
+  end
 
   local function present(report)
     local items = {}
@@ -301,7 +280,8 @@ function M.check(opts, on_done)
           lnum = 1,
           col = 1,
           type = "I",
-          text = "Orphan: no other note links to " .. frontmatter.extract_title(p),
+          text = "Orphan: no other note links to "
+            .. frontmatter.list_title(p, naming.parse_filename(vim.fs.basename(p)), #report.orphans),
         }
       end
     end
@@ -315,12 +295,13 @@ function M.check(opts, on_done)
     end
   end
 
-  local search = require("denote.search")
+  local buffers = scan.modified_buffers(seen_text)
   if opts.sync or (not on_done and opts.quickfix == false) then
-    return build_report(notes, search.run(spec) --[[@as denote.SearchMatch[] ]])
+    scan.each(text_notes, buffers, visit)
+    return result()
   end
-  return search.run(spec, function(matches)
-    local report = build_report(notes, matches)
+  return scan.each(text_notes, buffers, visit, function()
+    local report = result()
     if opts.quickfix ~= false then
       present(report)
     end

@@ -3,6 +3,7 @@
 local config = require("denote.config")
 local files = require("denote.files")
 local links = require("denote.links")
+local utils = require("denote.utils")
 
 local M = {}
 
@@ -17,6 +18,9 @@ function M.setup_highlights()
     DenoteTitle = { default = true, link = "Title" },
     DenoteKeywords = { default = true, link = "Tag" },
     DenoteExtension = { default = true, link = "NonText" },
+    DenoteMark = { default = true, link = "WarningMsg" },
+    DenoteMatch = { default = true, link = "IncSearch" },
+    DenoteKey = { default = true, link = "Special" },
     DenoteDelimiter = { default = true, link = "NonText" },
     DenoteLink = { default = true, link = "Underlined" },
     DenoteQueryLink = { default = true, link = "Special" },
@@ -120,31 +124,37 @@ local function set_diagnostics(bufnr, broken)
   vim.diagnostic.set(ns_diag, bufnr, diags)
 end
 
+local function inspect_links(lines, filetype, check, collect)
+  local broken, known, all = {}, {}, {}
+  local in_code = M.code_block_lines(lines, filetype)
+  for lnum, line in ipairs(lines) do
+    if not in_code[lnum] and (line:find("denote:", 1, true) or line:find("](", 1, true)) then
+      for _, link in ipairs(links.parse_line(line, lnum)) do
+        local id = link.identifier
+        if check and id then
+          if known[id] == nil then
+            known[id] = files.has_id(id)
+          end
+          if not known[id] then
+            broken[#broken + 1] = { lnum = lnum, start_col = link.start_col, end_col = link.end_col, identifier = id }
+          end
+        end
+        if collect then
+          all[#all + 1] = link
+        end
+      end
+    end
+  end
+  return broken, all, known
+end
+
 --- Return the broken `denote:` ID links in `lines` (targets resolved like `follow_link`,
 --- i.e. across the active directory, silos, and the journal directory).
 ---@param lines string[]
 ---@param filetype? string
 ---@return { lnum: integer, start_col: integer, end_col: integer, identifier: string }[]
 function M.broken_links(lines, filetype)
-  local out = {}
-  local known = {}
-  local in_code = M.code_block_lines(lines, filetype)
-  for lnum, line in ipairs(lines) do
-    if not in_code[lnum] and (line:find("denote:", 1, true) or line:find("](", 1, true)) then
-      for _, link in ipairs(links.parse_line(line, lnum)) do
-        local id = link.kind == "id" and link.identifier or nil
-        if id then
-          if known[id] == nil then
-            known[id] = files.has_id(id)
-          end
-          if not known[id] then
-            out[#out + 1] = { lnum = lnum, start_col = link.start_col, end_col = link.end_col, identifier = id }
-          end
-        end
-      end
-    end
-  end
-  return out
+  return (inspect_links(lines, filetype, true, false))
 end
 
 --- Highlight `denote:` links (and optionally flag broken IDs or conceal targets)
@@ -177,83 +187,104 @@ function M.decorate_buffer(bufnr, force)
   end
   vim.b[bufnr].denote_decorated_state = state_key
 
-  local check_broken = ui_opts.check_broken_links ~= false
-  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local broken = check_broken and M.broken_links(lines, ft) or {}
-  set_diagnostics(bufnr, broken)
-
-  -- Skip Org buffers when org.nvim is active (org.nvim draws its own links & concealment)
-  if ft == "org" and package.loaded["org"] then
-    return
-  end
-
+  local check = ui_opts.check_broken_links ~= false
+  local highlight = ui_opts.highlight_links and not (ft == "org" and package.loaded["org"])
   vim.api.nvim_buf_clear_namespace(bufnr, ns_links, 0, -1)
-  if not ui_opts.highlight_links then
+  if not check and not highlight then
+    set_diagnostics(bufnr, {})
     return
   end
-
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local broken, all, known = inspect_links(lines, ft, check, highlight)
+  set_diagnostics(bufnr, broken)
   local conceal = ui_opts.conceal_links == true
-  local broken_at = {}
-  for _, b in ipairs(broken) do
-    broken_at[b.lnum .. ":" .. b.start_col] = true
-  end
-
-  local in_code = M.code_block_lines(lines, ft)
-  for lnum, line in ipairs(lines) do
-    if not in_code[lnum] and (line:find("denote:", 1, true) or line:find("](", 1, true)) then
-      for _, link in ipairs(links.parse_line(line, lnum)) do
-        local hl = "DenoteLink"
-        if link.kind ~= "id" then
-          hl = "DenoteQueryLink"
-        elseif broken_at[lnum .. ":" .. link.start_col] then
-          hl = "DenoteBrokenLink"
-        end
+  for _, link in ipairs(all) do
+    local lnum = assert(link.lnum)
+    local line = lines[lnum]
+    local hl = "DenoteLink"
+    if link.kind ~= "id" then
+      hl = "DenoteQueryLink"
+    elseif known[link.identifier] == false then
+      hl = "DenoteBrokenLink"
+    end
+    pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.start_col - 1, {
+      end_col = link.end_col,
+      hl_group = hl,
+      priority = 120,
+    })
+    if conceal and link.description and link.description ~= "" then
+      -- Conceal link syntax around description when conceallevel > 0
+      if link.syntax == "markdown" then
+        local desc_start = link.start_col -- after `[`
+        local desc_end = desc_start + #link.description
         pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.start_col - 1, {
-          end_col = link.end_col,
-          hl_group = hl,
-          priority = 120,
+          end_col = link.start_col,
+          conceal = "",
         })
-        if conceal and link.description and link.description ~= "" then
-          -- Conceal link syntax around description when conceallevel > 0
-          if link.syntax == "markdown" then
-            local desc_start = link.start_col -- after `[`
-            local desc_end = desc_start + #link.description
-            pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.start_col - 1, {
-              end_col = link.start_col,
-              conceal = "",
-            })
-            pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, desc_end, {
-              end_col = link.end_col,
-              conceal = "",
-            })
-          elseif link.syntax == "org" then
-            local desc_idx = line:find("][", link.start_col, true)
-            if desc_idx then
-              pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.start_col - 1, {
-                end_col = desc_idx + 1,
-                conceal = "",
-              })
-              pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.end_col - 2, {
-                end_col = link.end_col,
-                conceal = "",
-              })
-            end
-          elseif link.syntax == "wiki" then
-            local pipe_idx = line:find("|", link.start_col, true)
-            if pipe_idx then
-              pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.start_col - 1, {
-                end_col = pipe_idx,
-                conceal = "",
-              })
-              pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.end_col - 2, {
-                end_col = link.end_col,
-                conceal = "",
-              })
-            end
-          end
+        pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, desc_end, {
+          end_col = link.end_col,
+          conceal = "",
+        })
+      elseif link.syntax == "org" then
+        local desc_idx = line:find("][", link.start_col, true)
+        if desc_idx then
+          pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.start_col - 1, {
+            end_col = desc_idx + 1,
+            conceal = "",
+          })
+          pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.end_col - 2, {
+            end_col = link.end_col,
+            conceal = "",
+          })
+        end
+      elseif link.syntax == "wiki" then
+        local pipe_idx = line:find("|", link.start_col, true)
+        if pipe_idx then
+          pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.start_col - 1, {
+            end_col = pipe_idx,
+            conceal = "",
+          })
+          pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_links, lnum - 1, link.end_col - 2, {
+            end_col = link.end_col,
+            conceal = "",
+          })
         end
       end
     end
+  end
+end
+
+-- Window-local options are restored by Neovim when switching buffers.
+function M.list_window()
+  vim.wo.wrap = false
+  vim.wo.number = false
+  vim.wo.relativenumber = false
+  vim.wo.signcolumn = "no"
+  vim.wo.cursorline = true
+  vim.wo.foldcolumn = "0"
+  vim.wo.foldenable = false
+end
+
+-- Keep key hints short enough for the current split. Full help is always on g?.
+function M.hints(buf, hints)
+  local win = vim.fn.bufwinid(buf)
+  local width = win ~= -1 and vim.api.nvim_win_get_width(win) or vim.o.columns
+  local text = ""
+  for _, hint in ipairs(hints) do
+    local prefix = text == "" and "  " or "   "
+    local next_text = text .. prefix .. hint
+    if #next_text > width then
+      break
+    end
+    text = next_text
+  end
+  return text
+end
+
+function M.highlight_hints(buf, ns, text)
+  utils.add_highlight(buf, ns, "Comment", 1, 0, -1)
+  for first, key in text:gmatch("  ()(%S+)") do
+    utils.add_highlight(buf, ns, "DenoteKey", 1, first - 1, first - 1 + #key)
   end
 end
 
@@ -285,6 +316,10 @@ function M.show_help(title, rows)
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable = false
 
+  local ns = vim.api.nvim_create_namespace("denote_help")
+  for i, r in ipairs(rows) do
+    utils.add_highlight(buf, ns, "DenoteKey", i - 1, 2, 2 + #r[1])
+  end
   local ui = vim.api.nvim_list_uis()[1]
   local cols = ui and ui.width or 80
   local total_rows = ui and ui.height or 24
@@ -303,6 +338,10 @@ function M.show_help(title, rows)
     title_pos = "center",
   })
 
+  vim.wo[win].wrap = true
+  vim.wo[win].linebreak = true
+  vim.wo[win].breakindent = true
+  vim.wo[win].cursorline = true
   local close = function()
     if vim.api.nvim_win_is_valid(win) then
       vim.api.nvim_win_close(win, true)

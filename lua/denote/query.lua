@@ -12,7 +12,7 @@
 
 local config = require("denote.config")
 local files = require("denote.files")
-local frontmatter = require("denote.frontmatter")
+local results = require("denote.results")
 local links = require("denote.links")
 local naming = require("denote.naming")
 local pickers = require("denote.pickers")
@@ -53,8 +53,6 @@ function M.search_contents(query, opts, on_done)
   }, on_done)
 end
 
-local ns = vim.api.nvim_create_namespace("denote_query")
-
 --- Open the interactive Denote grep / query results buffer (`denote-grep`).
 --- Supports all Denote 4.3.1 query refinement commands:
 ---   f: include files matching regexp (`denote-query-only-include-files`)
@@ -73,41 +71,25 @@ function M.grep(query, opts)
     if not q or vim.trim(q) == "" then
       return
     end
-    require("denote.ui").ensure_highlights()
     local current_query = vim.trim(q)
     local root = config.directory(opts.dir)
     local scoped_files = opts.files
     local all_matches = {}
     local loading = true
-    local handle = nil
     local include_filters = {}
     local exclude_filters = {}
     local include_keywords = {}
     local exclude_keywords = {}
     local sort_by = nil
     local reverse_sort = false
-    local line_targets = {}
-
-    local buf_name = "denote://query/" .. current_query
-    local old_bufs = {}
-    local existing_win
-    for _, b in ipairs(vim.api.nvim_list_bufs()) do
-      if vim.api.nvim_buf_is_valid(b) and vim.api.nvim_buf_get_name(b) == buf_name then
-        local w = vim.fn.bufwinid(b)
-        if w ~= -1 and vim.api.nvim_win_is_valid(w) then
-          existing_win = w
-        end
-        old_bufs[#old_bufs + 1] = b
-      end
-    end
-
-    local buf = vim.api.nvim_create_buf(false, true)
-    vim.bo[buf].buftype = "nofile"
-    vim.bo[buf].bufhidden = "wipe"
-    vim.bo[buf].swapfile = false
-    vim.bo[buf].filetype = "denote-query"
+    local view = results.new("query", current_query, origin_win)
+    local buf, map = view.buf, view.map
+    local context = true
 
     local function filtered_matches()
+      if #include_filters + #exclude_filters + #include_keywords + #exclude_keywords == 0 then
+        return all_matches
+      end
       local out = {}
       local need_kw = #include_keywords > 0 or #exclude_keywords > 0
       local root_prefix = root .. "/"
@@ -166,23 +148,6 @@ function M.grep(query, opts)
     end
 
     local function render()
-      if not vim.api.nvim_buf_is_valid(buf) then
-        return
-      end
-      vim.b[buf].denote_loading = loading
-      if loading then
-        vim.bo[buf].modifiable = true
-        vim.api.nvim_buf_set_lines(buf, 0, -1, false, {
-          string.format("Denote Query: %q  (searching…)", current_query),
-          string.rep("─", 60),
-        })
-        vim.bo[buf].modifiable = false
-        return
-      end
-      local shown = filtered_matches()
-      line_targets = {}
-      local lines, hls = {}, {}
-
       local filter_info = ""
       if #include_filters > 0 then
         filter_info = filter_info .. "  +[" .. table.concat(include_filters, ", ") .. "]"
@@ -200,148 +165,43 @@ function M.grep(query, opts)
         filter_info = filter_info .. "  sort:" .. sort_by .. (reverse_sort and "↓" or "↑")
       end
 
-      lines[1] = string.format(
-        "Denote Query: %q  [%d match%s]%s  (g? help)",
-        current_query,
-        #shown,
-        #shown == 1 and "" or "es",
-        filter_info
-      )
-      hls[#hls + 1] = { 0, 0, -1, "DenoteBacklinksHeader" }
-      lines[2] = string.rep("─", 60)
-      hls[#hls + 1] = { 1, 0, -1, "DenoteDelimiter" }
-
-      if #shown == 0 then
-        lines[3] = "  (no matches)"
-        hls[#hls + 1] = { 2, 0, -1, "Comment" }
-      else
-        local order, grouped = {}, {}
-        for _, m in ipairs(shown) do
-          if not grouped[m.file] then
-            grouped[m.file] = {}
-            order[#order + 1] = m.file
-          end
-          grouped[m.file][#grouped[m.file] + 1] = m
-        end
-        if sort_by then
-          order = sort.sort_files(order, sort_by, reverse_sort)
-        end
-
-        for _, f in ipairs(order) do
-          local parsed = naming.parse_filename(f)
-          local title = frontmatter.extract_title(f)
-          local row = #lines + 1
-          local id_str = parsed.identifier or ""
-          lines[row] = string.format("%s  %s", id_str, title)
-          line_targets[row] = { file = f, lnum = grouped[f][1].lnum, col = grouped[f][1].col }
-          hls[#hls + 1] = { row - 1, 0, #id_str, "DenoteIdentifier" }
-          hls[#hls + 1] = { row - 1, #id_str + 2, -1, "DenoteBacklinksFile" }
-
-          for _, m in ipairs(grouped[f]) do
-            local mrow = #lines + 1
-            local prefix = string.format("  %4d: ", m.lnum)
-            lines[mrow] = prefix .. m.text
-            line_targets[mrow] = { file = f, lnum = m.lnum, col = m.col }
-            hls[#hls + 1] = { mrow - 1, 0, #prefix, "DenoteBacklinksLineNr" }
-            hls[#hls + 1] = { mrow - 1, #prefix, -1, "DenoteBacklinksMatch" }
-          end
-        end
-      end
-
-      vim.bo[buf].modifiable = true
-      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-      vim.bo[buf].modifiable = false
-      vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-      for _, h in ipairs(hls) do
-        utils.add_highlight(buf, ns, h[4], h[1], h[2], h[3])
-      end
+      view.render({
+        loading = loading,
+        matches = loading and {} or filtered_matches(),
+        label = "Query",
+        title = current_query,
+        pattern = current_query,
+        context = context,
+        sort_by = sort_by,
+        reverse = reverse_sort,
+        filters = filter_info,
+        hint = "f filter",
+        empty = filter_info ~= "" and "No matches. Press c to clear filters." or "No matches. Press r to refresh.",
+      })
     end
 
-    --- (Re)run the search asynchronously and re-render when results arrive.
-    ---@param search_opts table
-    local function refresh(search_opts)
-      if handle then
-        handle.cancel()
+    local function refresh()
+      if view.handle then
+        view.handle.cancel()
       end
       loading = true
       render()
-      handle = M.search_contents(current_query, search_opts, function(matches)
-        handle = nil
-        if not vim.api.nvim_buf_is_valid(buf) then
-          return
+      view.handle = M.search_contents(
+        current_query,
+        { dir = root, files = scoped_files, file_regexp = opts.file_regexp },
+        function(matches)
+          view.handle = nil
+          all_matches = matches
+          loading = false
+          render()
         end
-        all_matches = matches
-        loading = false
-        render()
-        for _, win in ipairs(vim.fn.win_findbuf(buf)) do
-          if vim.api.nvim_win_get_cursor(win)[1] < 3 and vim.api.nvim_buf_line_count(buf) >= 3 then
-            pcall(vim.api.nvim_win_set_cursor, win, { 3, 0 })
-          end
-        end
-      end)
+      )
     end
-
-    if existing_win and vim.api.nvim_win_is_valid(existing_win) then
-      vim.api.nvim_set_current_win(existing_win)
-      vim.api.nvim_win_set_buf(existing_win, buf)
-    else
-      vim.cmd(config.opts.window_cmd or "botright 15split")
-      vim.api.nvim_win_set_buf(0, buf)
-    end
-    for _, old_b in ipairs(old_bufs) do
-      if vim.api.nvim_buf_is_valid(old_b) then
-        pcall(vim.api.nvim_buf_delete, old_b, { force = true })
-      end
-    end
-    pcall(vim.api.nvim_buf_set_name, buf, buf_name)
-    vim.api.nvim_create_autocmd("BufWipeout", {
-      buffer = buf,
-      once = true,
-      callback = function()
-        if handle then
-          handle.cancel()
-        end
-      end,
-    })
-    refresh(opts)
-
-    local function jump(how)
-      local row = vim.api.nvim_win_get_cursor(0)[1]
-      local t = line_targets[row]
-      if not t then
-        return
-      end
-      if
-        how == "other"
-        and origin_win ~= vim.api.nvim_get_current_win()
-        and vim.api.nvim_win_is_valid(origin_win)
-        and vim.api.nvim_win_get_config(origin_win).relative == ""
-        and vim.bo[vim.api.nvim_win_get_buf(origin_win)].buftype == ""
-      then
-        vim.api.nvim_set_current_win(origin_win)
-        utils.open_file(t.file, "edit")
-      else
-        utils.open_file(t.file, how)
-      end
-      local max_lnum = math.max(1, vim.api.nvim_buf_line_count(0))
-      vim.api.nvim_win_set_cursor(0, { math.max(1, math.min(t.lnum, max_lnum)), math.max(0, t.col - 1) })
-    end
-
-    local map = function(lhs, fn, desc)
-      vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, desc = "denote: " .. desc })
-    end
-    map("<CR>", function()
-      jump("other")
-    end, "jump to match")
-    map("o", function()
-      jump("other")
-    end, "jump to match")
-    map("v", function()
-      jump("vsplit")
-    end, "open match in vsplit")
-    map("s", function()
-      jump("split")
-    end, "open match in split")
+    refresh()
+    map("<Tab>", function()
+      context = not context
+      render()
+    end, "toggle matching lines")
     map("f", function()
       vim.ui.input({ prompt = "Keep matches matching: " }, function(pat)
         if pat and vim.trim(pat) ~= "" then
@@ -389,7 +249,7 @@ function M.grep(query, opts)
           current_query = vim.trim(nq)
           scoped_files = matched_files
           include_filters, exclude_filters, include_keywords, exclude_keywords = {}, {}, {}, {}
-          refresh({ dir = opts.dir, files = scoped_files })
+          refresh()
         end
       end)
     end, "focus search in matched files")
@@ -416,21 +276,21 @@ function M.grep(query, opts)
       exclude_filters = {}
       include_keywords = {}
       exclude_keywords = {}
-      scoped_files = opts.files
-      refresh(opts)
+      if scoped_files ~= opts.files then
+        scoped_files = opts.files
+        refresh()
+      else
+        render()
+      end
     end, "clear all filters")
-    map("r", function()
-      refresh({
-        dir = opts.dir,
-        files = scoped_files,
-        file_regexp = opts.file_regexp,
-      })
-    end, "refresh results")
-    map("q", "<Cmd>bwipeout<CR>", "close query results")
+    map("r", refresh, "refresh results")
     map("g?", function()
       require("denote.ui").show_help("Denote Query Results", {
         { "<CR> / o", "Jump to match in other window" },
         { "v / s", "Open in vertical / horizontal split" },
+        { "[f / ]f", "Previous / next file" },
+        { "<Tab>", "Toggle matching lines / file headings" },
+        { "Q", "Send filtered matches to quickfix" },
         { "f / x", "Include / exclude matches by regexp" },
         { "k / K", "Include / exclude files by keyword" },
         { "/", "Focus search: new grep within matched files" },

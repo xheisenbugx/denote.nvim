@@ -36,25 +36,39 @@ end
 ---@param bufnr integer
 ---@param path string
 local function save_loaded_buffer(bufnr, path)
-  if not (bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr)) then
-    return
-  end
-  if vim.bo[bufnr].buftype ~= "" then
-    return
+  if vim.bo[bufnr].buftype ~= "" or vim.bo[bufnr].readonly or not vim.bo[bufnr].modifiable then
+    return "Cannot write read-only buffer: " .. path
   end
   renaming_bufs[bufnr] = true
-  local ok = pcall(vim.api.nvim_buf_call, bufnr, function()
+  local ok, err = pcall(vim.api.nvim_buf_call, bufnr, function()
     vim.cmd("silent write!")
   end)
   renaming_bufs[bufnr] = nil
   if not ok then
-    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    if utils.write_lines(path, lines) then
-      pcall(function()
-        vim.bo[bufnr].modified = false
-      end)
+    -- Never bypass a failed BufWriteCmd with a raw write to disk.
+    return "Could not save " .. path .. ": " .. tostring(err)
+  end
+end
+
+-- Preserve the existing line endings and final newline when editing a closed note.
+local function read_document(path)
+  local raw = utils.read_file(path)
+  if not raw or raw:find("\0", 1, true) then
+    return nil, "Cannot read text from " .. path
+  end
+  local eol = raw:find("\r\n", 1, true) and "\r\n" or "\n"
+  local lines = vim.split(raw, eol, { plain = true })
+  local trailing = lines[#lines] == ""
+  if trailing then
+    table.remove(lines)
+  end
+  local function write(dest, updated)
+    local ok, err = utils.write_file(dest, table.concat(updated, eol) .. (trailing and eol or ""))
+    if not ok then
+      return "Could not save " .. dest .. ": " .. tostring(err)
     end
   end
+  return lines, nil, write
 end
 
 --- Check whether a confirmation key is enabled in `config.opts.rename_confirmations`.
@@ -172,43 +186,41 @@ end
 ---@param path string
 ---@param updates table
 ---@param add_if_missing? boolean
----@param force_save_loaded? boolean
 ---@return boolean changed
----@return boolean saved_loaded
-local function sync_front_matter(path, updates, add_if_missing, force_save_loaded)
+---@return string|nil err
+local function sync_front_matter(path, updates, add_if_missing)
   local bufnr = utils.find_buffer(path)
+  local lines, err, write
   if bufnr and vim.api.nvim_buf_is_loaded(bufnr) then
-    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    local ft = frontmatter.detect_file_type(path, lines)
-    if not ft then
-      return false, false
+    if not vim.bo[bufnr].modifiable or vim.bo[bufnr].readonly then
+      return false, "Cannot update read-only note: " .. path
     end
-    local was_modified = vim.bo[bufnr].modified
-    local new_lines, changed = frontmatter.rewrite_lines(lines, ft, updates, { add_if_missing = add_if_missing })
-    local saved = false
-    if changed and vim.bo[bufnr].modifiable then
-      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, new_lines)
-    end
-    if (changed or (force_save_loaded and not was_modified)) and utils.exists(path) then
-      save_loaded_buffer(bufnr, path)
-      saved = true
-    end
-    return changed, saved
+    lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   else
-    if not utils.exists(path) then
-      return false, false
+    lines, err, write = read_document(path)
+    if not lines then
+      return false, err
     end
-    local lines = utils.read_lines(path)
-    local ft = frontmatter.detect_file_type(path, lines)
-    if not ft then
-      return false, false
-    end
-    local new_lines, changed = frontmatter.rewrite_lines(lines, ft, updates, { add_if_missing = add_if_missing })
-    if changed then
-      utils.write_lines(path, new_lines)
-    end
-    return changed, false
   end
+  local ft = frontmatter.detect_file_type(path, lines)
+  if not ft then
+    return false, "Unsupported file type: " .. path
+  end
+  local updated, changed = frontmatter.rewrite_lines(lines, ft, updates, { add_if_missing = add_if_missing })
+  if not changed then
+    return false
+  end
+  if write then
+    err = write(path, updated)
+  else
+    assert(bufnr)
+    local dirty = vim.bo[bufnr].modified
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, updated)
+    if not dirty and utils.exists(path) then
+      err = save_loaded_buffer(bufnr, path)
+    end
+  end
+  return err == nil, err
 end
 
 ---@class denote.RenameOpts
@@ -236,6 +248,12 @@ function M.rename_sync(opts)
   end
   path = utils.normalize(path)
 
+  if not utils.is_file(path) then
+    local b = utils.find_buffer(path)
+    if not b or not vim.api.nvim_buf_is_loaded(b) or vim.bo[b].buftype ~= "" or utils.is_dir(path) then
+      return nil, "No note to rename at " .. path
+    end
+  end
   local parsed = naming.parse_filename(path)
   local fm = frontmatter.parse_file(path)
   local dir = vim.fn.fnamemodify(path, ":h")
@@ -243,6 +261,14 @@ function M.rename_sync(opts)
   -- Determine identifier: explicit > date > existing > unique from mtime/now
   local id = opts.identifier
   local ts = nil
+  if id and id ~= parsed.identifier then
+    if id == "" or id:find("[/\\%c]") or id:find("@@") or id:find("==") or id:find("%-%-") or id:find("__") then
+      return nil, "Invalid Denote identifier: " .. id
+    end
+    if collect_existing_ids(dir, path)[id] then
+      return nil, "Identifier already in use: " .. id
+    end
+  end
   if not id and opts.date then
     local parsed_ts, derr = utils.parse_date(opts.date)
     if not parsed_ts then
@@ -307,43 +333,37 @@ function M.rename_sync(opts)
     renamed_on_disk = existed_on_disk
   end
 
-  local saved_loaded = false
-  if opts.rewrite_front_matter ~= false and frontmatter.detect_file_type(new_path) then
-    local fm_now = frontmatter.parse_file(new_path)
-    local should_add = opts.add_front_matter == true
-    if fm_now and fm_now.has_front_matter then
-      if confirm_action("rewrite_front_matter", "Rewrite front matter in " .. new_name .. "?") then
-        local _, did_save = sync_front_matter(new_path, {
-          title = title,
-          date = ts,
-          keywords = keywords,
-          signature = signature,
-          identifier = id,
-        }, false, renamed_on_disk)
-        saved_loaded = did_save
-      end
-    elseif should_add then
-      if confirm_action("add_front_matter", "Add front matter to " .. new_name .. "?") then
-        local _, did_save = sync_front_matter(new_path, {
-          title = title,
-          keywords = keywords,
-          signature = signature,
-          identifier = id,
-          date = ts or naming.identifier_to_time(id) or os.time(),
-        }, true, renamed_on_disk)
-        saved_loaded = did_save
-      end
+  local changed, save_err
+  if opts.rewrite_front_matter ~= false and fm then
+    local add = not fm.has_front_matter and opts.add_front_matter == true
+    if
+      (fm.has_front_matter and confirm_action("rewrite_front_matter", "Rewrite front matter in " .. new_name .. "?"))
+      or (add and confirm_action("add_front_matter", "Add front matter to " .. new_name .. "?"))
+    then
+      changed, save_err = sync_front_matter(new_path, {
+        title = title,
+        date = ts or (add and (naming.identifier_to_time(id) or os.time()) or nil),
+        keywords = keywords,
+        signature = signature,
+        identifier = id,
+      }, add)
     end
   end
 
-  -- Ensure a loaded buffer renamed on disk clears BF_NOTEDITED even when front matter was untouched
-  if renamed_on_disk and not saved_loaded then
-    local loaded_buf = utils.find_buffer(new_path)
-    if loaded_buf and vim.api.nvim_buf_is_loaded(loaded_buf) then
-      if not vim.bo[loaded_buf].modified then
-        save_loaded_buffer(loaded_buf, new_path)
+  if renamed_on_disk then
+    local b = utils.find_buffer(new_path)
+    if b and vim.api.nvim_buf_is_loaded(b) and (not changed or vim.bo[b].modified) then
+      -- :file sets BF_NOTEDITED, which makes the next :write fail with E13.
+      -- Visiting the same buffer via :split clears it without reloading the
+      -- file, rewriting its bytes, saving drafts, or losing the undo tree.
+      local layout = vim.fn.winrestcmd()
+      local ok = pcall(vim.api.nvim_buf_call, b, function()
+        vim.cmd("silent noautocmd keepalt keepjumps split % | noautocmd close")
+      end)
+      if ok then
+        pcall(vim.api.nvim_exec2, layout, {})
       else
-        utils.warn("Renamed file on disk; buffer has unsaved edits — run :w to save")
+        utils.warn("Renamed " .. new_name .. ". Check the file before using :write! to save edits.")
       end
     end
   end
@@ -362,7 +382,7 @@ function M.rename_sync(opts)
   end
   pcall(vim.api.nvim_exec_autocmds, "User", { pattern = "DenoteRenameFile", data = event_data })
 
-  return new_path, nil
+  return new_path, save_err
 end
 
 --- Interactively rename a file (title, keywords, signature) matching `denote-rename-file`.
@@ -548,8 +568,8 @@ function M.rename_file_using_front_matter(file)
   end
 
   local parsed = naming.parse_filename(path)
-  local id = (fm.identifier and fm.identifier:match("^" .. naming.ID_PATTERN .. "$")) and fm.identifier
-    or parsed.identifier
+  -- As in Denote, metadata edits must never invalidate incoming links.
+  local id = parsed.identifier or (fm.identifier and fm.identifier:match("^" .. naming.ID_PATTERN .. "$"))
 
   local new_path, err = M.rename_sync({
     file = path,
@@ -597,14 +617,17 @@ function M.add_front_matter(file)
   local id = parsed.identifier
     or naming.unique_identifier(os.time(), collect_existing_ids(vim.fn.fnamemodify(path, ":h"), path))
   local title = parsed.title and naming.desluggify("title", parsed.title) or naming.split_extension(parsed.filename)
-  local changed = sync_front_matter(path, {
+  local changed, err = sync_front_matter(path, {
     title = title,
     keywords = parsed.keywords or {},
     signature = parsed.signature or "",
     identifier = id,
     date = naming.identifier_to_time(id) or os.time(),
   }, true)
-  return changed, nil
+  if err and not file then
+    utils.error(err)
+  end
+  return changed, err
 end
 
 --- Add keywords to `file` (updating filename and front matter) (`denote-keywords-add`).
@@ -731,16 +754,29 @@ function M.change_file_type_and_front_matter(file, new_file_type)
   end
   path = utils.normalize(path)
 
+  if not frontmatter.detect_file_type(path, {}) then
+    return nil, "Unsupported file type for conversion: " .. path
+  end
+
   local function apply(target_ft)
     local _, ft = frontmatter.get_spec(target_ft)
+    if ft ~= target_ft and target_ft ~= "markdown" and target_ft ~= "md" then
+      return nil, "Unknown file type: " .. target_ft
+    end
     local new_ext = frontmatter.extension_for(ft)
     local parsed = naming.parse_filename(path)
     local bufnr = utils.find_buffer(path)
-    local lines
+    local lines, err, write
     if bufnr and vim.api.nvim_buf_is_loaded(bufnr) then
+      if vim.bo[bufnr].readonly or not vim.bo[bufnr].modifiable or vim.bo[bufnr].modified then
+        return nil, "Conversion requires a saved, writable note: " .. path
+      end
       lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     else
-      lines = utils.read_lines(path)
+      lines, err, write = read_document(path)
+      if not lines then
+        return nil, err
+      end
     end
 
     local old_ft = frontmatter.detect_file_type(path, lines)
@@ -748,9 +784,8 @@ function M.change_file_type_and_front_matter(file, new_file_type)
     local body_lines = frontmatter.strip_front_matter(lines, old_ft)
 
     local dir = vim.fn.fnamemodify(path, ":h")
-    local id = (old_fm and old_fm.identifier and old_fm.identifier:match("^" .. naming.ID_PATTERN .. "$"))
-        and old_fm.identifier
-      or parsed.identifier
+    local id = parsed.identifier
+      or (old_fm and old_fm.identifier and old_fm.identifier:match("^" .. naming.ID_PATTERN .. "$"))
       or naming.unique_identifier(os.time(), collect_existing_ids(dir, path))
     local title = (old_fm and old_fm.title and old_fm.title ~= "") and old_fm.title
       or (parsed.title and naming.desluggify("title", parsed.title))
@@ -770,13 +805,6 @@ function M.change_file_type_and_front_matter(file, new_file_type)
     })
     local new_path = dir .. "/" .. new_name
 
-    if new_path ~= path then
-      local ok_mv, mv_err = rename_on_disk_and_buffer(path, new_path)
-      if not ok_mv then
-        return nil, mv_err
-      end
-    end
-
     local new_fm = frontmatter.format({
       title = title,
       date = ts,
@@ -791,21 +819,31 @@ function M.change_file_type_and_front_matter(file, new_file_type)
     end
     local final_lines = vim.list_extend(fm_lines, body_lines)
 
-    local target_buf = utils.find_buffer(new_path)
-    if target_buf and vim.api.nvim_buf_is_loaded(target_buf) then
-      if vim.bo[target_buf].modifiable then
-        vim.api.nvim_buf_set_lines(target_buf, 0, -1, false, final_lines)
+    if new_path ~= path then
+      local ok_mv, mv_err = rename_on_disk_and_buffer(path, new_path)
+      if not ok_mv then
+        return nil, mv_err
       end
-      save_loaded_buffer(target_buf, new_path)
-      -- Re-detect Neovim filetype for the new extension
-      pcall(vim.api.nvim_buf_call, target_buf, function()
-        vim.cmd("filetype detect")
-      end)
-    else
-      utils.write_lines(new_path, final_lines)
     end
 
-    return new_path, nil
+    if write then
+      err = write(new_path, final_lines)
+      if err and new_path ~= path then
+        local restored, restore_err = rename_on_disk_and_buffer(new_path, path)
+        if not restored then
+          return new_path, err .. ". " .. tostring(restore_err)
+        end
+        return nil, err
+      end
+    else
+      assert(bufnr)
+      vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, final_lines)
+      err = save_loaded_buffer(bufnr, new_path)
+      pcall(vim.api.nvim_buf_call, bufnr, function()
+        vim.cmd("filetype detect")
+      end)
+    end
+    return new_path, err
   end
 
   if new_file_type then

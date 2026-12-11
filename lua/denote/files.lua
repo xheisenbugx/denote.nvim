@@ -156,6 +156,10 @@ local function get_index(root)
     entry.validated_at = tick
     return entry
   end
+  if entry then
+    -- The next completion request must see externally created or renamed files.
+    M.generation = M.generation + 1
+  end
   entry = scan(root)
   entry.validated_at = tick
   index[root] = entry
@@ -182,8 +186,27 @@ end
 function M.is_text_file(path, exts)
   exts = exts or text_extensions()
   local _, ext = naming.split_extension(vim.fs.basename(path))
-  local primary = (ext:match("^(%.[^%.]+)") or ext):lower()
-  return exts[primary] == true
+  -- A wrapped file (.org.gpg, .md.age, .txt.gz) is opaque on disk.
+  return exts[ext:lower()] == true
+end
+
+-- Parse each basename once per scan, sharing the result with link resolution.
+local function classify(entry)
+  if entry.ids then
+    return
+  end
+  local exts = text_extensions()
+  local denote, text, ids = {}, {}, {}
+  for _, full in ipairs(entry.files) do
+    local parsed = naming.parse_filename(vim.fs.basename(full))
+    local id = parsed.identifier
+    denote[full] = id ~= nil
+    text[full] = exts[parsed.extension:lower()] == true
+    if id and not ids[id] then
+      ids[id] = full
+    end
+  end
+  entry.denote, entry.text, entry.ids = denote, text, ids
 end
 
 --- Return true if any directory component of `rel` matches `pattern`.
@@ -212,15 +235,7 @@ function M.list(opts)
   end
 
   local entry = get_index(root)
-  if not entry.denote then
-    local exts_all = text_extensions()
-    local denote, text = {}, {}
-    for _, full in ipairs(entry.files) do
-      denote[full] = naming.is_denote_file(full)
-      text[full] = M.is_text_file(full, exts_all)
-    end
-    entry.denote, entry.text = denote, text
-  end
+  classify(entry)
   local text_only = opts.text_only
   local extra_dirs = opts.excluded_dirs_regexp ~= "" and opts.excluded_dirs_regexp or nil
   local regexp = opts.regexp ~= "" and opts.regexp or nil
@@ -236,7 +251,7 @@ function M.list(opts)
     if include and text_only and not entry.text[full] then
       include = false
     end
-    local rel = (include and need_rel) and utils.relpath(full, root) or ""
+    local rel = (include and need_rel) and full:sub(#root + 2) or ""
     if include and extra_dirs and rel_dir_excluded(rel, extra_dirs) then
       include = false
     end
@@ -307,16 +322,7 @@ local function id_map(dir)
     return {}
   end
   local entry = get_index(root)
-  if not entry.ids then
-    local ids = {}
-    for _, path in ipairs(entry.files) do
-      local id = naming.retrieve_identifier(path)
-      if id and not ids[id] then
-        ids[id] = path
-      end
-    end
-    entry.ids = ids
-  end
+  classify(entry)
   return entry.ids
 end
 

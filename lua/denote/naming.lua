@@ -239,9 +239,10 @@ end
 ---@param path string
 ---@return denote.ParsedFile
 function M.parse_filename(path)
-  local norm = path:find("[/\\]") and utils.normalize(path) or path
-  local dir = path:find("[/\\]") and vim.fn.fnamemodify(norm, ":h") or ""
-  local filename = vim.fn.fnamemodify(norm, ":t")
+  local has_dir = path:find("[/\\]")
+  local norm = has_dir and utils.normalize(path) or path
+  local dir = has_dir and vim.fs.dirname(norm) or ""
+  local filename = has_dir and vim.fs.basename(norm) or norm
   local stem, extension = M.split_extension(filename)
 
   local result = {
