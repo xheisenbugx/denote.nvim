@@ -5,6 +5,14 @@ All notable changes to this project are documented here. The project uses
 [release-please](https://github.com/googleapis/release-please) from
 [Conventional Commits](https://www.conventionalcommits.org/); do not edit them by hand.
 
+## [0.3.0](https://github.com/xheisenbugx/denote.nvim/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* improve note workflows and search results ([a0417f0](https://github.com/xheisenbugx/denote.nvim/commit/a0417f0ea0af6b08b693b6b128d2f1747a74225c))
+* improve note workflows and search results ([6eef934](https://github.com/xheisenbugx/denote.nvim/commit/6eef934bb4e4649e55a5da73f1bc674f7c7ce921))
+
 ## [0.2.0](https://github.com/xheisenbugx/denote.nvim/compare/v0.1.0...v0.2.0) (2026-11-25)
 
 
