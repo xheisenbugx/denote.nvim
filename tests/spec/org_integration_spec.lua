@@ -82,6 +82,29 @@ describe("denote.integrations.org", function()
     end)
   end)
 
+  it("resolves denote: links for org.nvim transclusion", function()
+    with_temp_dir(function(dir)
+      denote.setup({ directory = dir, file_type = "org", mappings = { enabled = false } })
+      local n1 = denote.create_sync({
+        title = "Transclusion Source",
+        date = "2026-11-23 22:00:00",
+        body = "* Summary\nShort text.\n",
+        open = false,
+      })
+
+      eq({ path = n1.path }, org_int.transclude_target(n1.identifier))
+      eq({ path = n1.path, search = "*Summary" }, org_int.transclude_target(n1.identifier .. "::*Summary"))
+
+      local res, err = org_int.transclude_target("20000101T000000::*Summary")
+      eq(nil, res)
+      eq("Cannot find Denote file with identifier: 20000101T000000", err)
+
+      res, err = org_int.transclude_target("query-contents:summary")
+      eq(nil, res)
+      eq("Cannot transclude a denote: query link: query-contents:summary", err)
+    end)
+  end)
+
   it("registers denote: link type and dynamic blocks into org.nvim when present", function()
     -- Mock org.nvim modules in package.loaded to verify live hook wiring
     local dblock_writers = {}
@@ -99,6 +122,7 @@ describe("denote.integrations.org", function()
     ok(type(mock_org_config.opts.links.types.denote.follow) == "function")
     ok(type(mock_org_config.opts.links.types.denote.store) == "function")
     ok(type(mock_org_config.opts.links.types.denote.export) == "function")
+    ok(type(mock_org_config.opts.links.types.denote.transclude) == "function")
     eq("DenoteLink", mock_org_config.opts.links.types.denote.face)
     ok(type(dblock_writers["denote-links"]) == "function")
     ok(type(dblock_writers["denote-backlinks"]) == "function")

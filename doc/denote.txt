@@ -248,14 +248,17 @@ to close the results.
 7. ORG MODE (ORG.NVIM) & MARKDOWN                              *denote-syntax*
 
 When `xheisenbugx/org.nvim` is installed, `denote.nvim` automatically hooks:
-  - `org.config.opts.links.types.denote` (`follow`, `store`, `export`, `face`)
+  - `org.config.opts.links.types.denote` (`follow`, `store`, `export`,
+    `transclude`, `face`)
   - `org.dblock` writers for `denote-links`, `denote-backlinks`, `denote-files`
 
 Pressing `<CR>` in an `.org` file follows `[[denote:ID][Title]]`,
 `[[denote:ID::*Heading][Title::Heading]]`, `[[denote:ID::#custom-id][...]]`,
 and live query links. `<leader>ols` stores a `denote:` link for the current
 note, and `org.nvim` export converts `denote:` links for HTML, Markdown,
-LaTeX, ASCII, and Org automatically.
+LaTeX, ASCII, and Org automatically. With `org.nvim`'s transclusion extension,
+`#+transclude: [[denote:ID]]` shows the note and
+`#+transclude: [[denote:ID::*Heading]]` one heading of it.
 
 In Markdown files, links default to `[Title](denote:ID)` (configurable via
 `markdown_link_style = "denote" | "wiki" | "relative"`), and heading links

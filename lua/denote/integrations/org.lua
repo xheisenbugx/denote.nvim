@@ -8,6 +8,8 @@
 ---      `denote:ID` link (or `denote:ID::#custom-id` when on an Org heading with `:CUSTOM_ID:`).
 ---    - `export(path, desc, backend, info)`: exports `denote:` links cleanly across
 ---      `org.nvim`'s HTML, Markdown/GFM, LaTeX/Beamer, ASCII, and Org exporters.
+---    - `transclude(path)`: the note (and heading) a `#+transclude: [[denote:ID::*Heading]]`
+---      keyword shows, for `org.nvim`'s transclusion extension.
 ---    - `face = "DenoteLink"`: native link highlighting & concealment in `org.nvim`.
 --- 2. Org dynamic blocks (matching `denote-org`):
 ---    - `denote-links` (`:regexp`, `:not-regexp`, `:excluded-dirs-regexp`, `:sort-by-component`, `:reverse-sort`, `:id-only`, `:include-date`)
@@ -301,6 +303,26 @@ function M.store_link()
   }
 end
 
+--- Resolve a `denote:` link for `org.nvim`'s `#+transclude:` keyword: the note
+--- with the identifier, and the search option after `::` (`*Heading`,
+--- `#custom-id`) as the target inside it. Query links name no single note,
+--- so they can't be transcluded.
+---@param path string Link path after `denote:`
+---@return { path: string, search?: string }|nil
+---@return string|nil err
+function M.transclude_target(path)
+  local parsed = links.parse_target(path)
+  if parsed.kind ~= "id" then
+    return nil, "Cannot transclude a denote: query link: " .. path
+  end
+  local file = files.find_by_id(parsed.identifier)
+  if not file then
+    return nil, "Cannot find Denote file with identifier: " .. parsed.identifier
+  end
+  local search = parsed.search ~= "" and parsed.search or nil
+  return { path = file, search = search }
+end
+
 --- Register `denote:` link type and dynamic blocks with `org.nvim` if installed.
 --- Safe to call multiple times (idempotent).
 ---@return boolean attached True when `org.nvim` was found and hooked
@@ -318,6 +340,7 @@ function M.attach()
     end,
     store = M.store_link,
     export = M.export_link,
+    transclude = M.transclude_target,
     complete = function()
       local out = {}
       for _, p in ipairs(files.list({ denote_only = true })) do
